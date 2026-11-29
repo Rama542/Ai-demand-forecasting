@@ -10,12 +10,13 @@ the UI renders an error or empty state instead.
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 import re
 import time
 from typing import Any
-from urllib.error import URLError
-from urllib.parse import quote_plus
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote_plus, urlencode
 from urllib.request import Request, urlopen
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
@@ -26,7 +27,7 @@ from app.services.market_data import (
     SYMBOLS, hub as market_hub, normalize_interval, normalize_symbol,
 )
 from app.services.backtester import run_backtest
-from app.services.forecast import forecast_report
+from app.services.forecast import apply_live_social_overlay, forecast_report
 from app.services.recommendation import generate_recommendation, indicator_readings
 from app.services.strategies import STRATEGIES, execution_notes, strategy_catalog
 from app.services.analytics import (
@@ -87,6 +88,135 @@ def _cached(key: str, ttl: float, producer):
             _cache.pop(stale, None)
     _cache[key] = {"ts": now, "value": value}
     return value
+
+
+# X / Twitter social sentiment ------------------------------------------------
+#
+# This deliberately lives at the API boundary: the bearer token never reaches
+# React, and callers receive only derived aggregates. Recent Search is not a
+# substitute for a long historical social dataset, so its result is treated as
+# a live context signal rather than a fake backtested feature.
+X_RECENT_SEARCH_URL = "https://api.x.com/2/tweets/search/recent"
+X_SOCIAL_CACHE_SECONDS = 300.0
+_BULLISH_WORDS = {
+    "beat", "beats", "bullish", "breakout", "buyback", "growth", "gain", "gains", "green",
+    "upgrade", "upside", "strong", "surge", "rally", "profit", "profits", "outperform",
+    "positive", "record", "recovery", "accumulate",
+}
+_BEARISH_WORDS = {
+    "bearish", "breakdown", "cut", "cuts", "crash", "decline", "drop", "drops", "fall",
+    "falls", "loss", "losses", "downgrade", "weak", "warning", "selloff", "fraud", "risk",
+    "negative", "plunge", "concern",
+}
+
+
+def _x_search_query(symbol: str) -> str:
+    """Build a narrow, English-language query for one instrument."""
+    meta = lookup(symbol)
+    name = str(meta.get("name") or symbol).replace('"', "")
+    return f'("{symbol}" OR #{symbol} OR "{name}") lang:en -is:retweet'
+
+
+def _sentiment_score(text: str) -> float:
+    """Small transparent finance lexicon returning a score in [-1, 1]."""
+    words = set(re.findall(r"[a-zA-Z]+", text.lower()))
+    positive = len(words & _BULLISH_WORDS)
+    negative = len(words & _BEARISH_WORDS)
+    if positive == negative:
+        return 0.0
+    return (positive - negative) / max(1, positive + negative)
+
+
+def _social_sentiment(symbol: str) -> dict[str, Any]:
+    """Fetch recent public X posts and return privacy-safe aggregate features.
+
+    A missing key, exhausted API quota, or no matching posts is a normal empty
+    state. The endpoint never returns the bearer token or raw post text.
+    """
+    token = os.getenv("X_BEARER_TOKEN", "").strip()
+    if not token:
+        return {
+            "provider": "x", "symbol": symbol, "status": "not_configured",
+            "posts_analyzed": 0, "feature_ready": False,
+            "notice": "Set X_BEARER_TOKEN on the backend to enable recent X sentiment.",
+        }
+
+    def fetch() -> dict[str, Any]:
+        params = {
+            "query": _x_search_query(symbol),
+            "max_results": "100",
+            "tweet.fields": "created_at,public_metrics,lang",
+        }
+        request = Request(
+            f"{X_RECENT_SEARCH_URL}?{urlencode(params)}",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "MarketMind/1.0"},
+            method="GET",
+        )
+        try:
+            with urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            return {
+                "provider": "x", "symbol": symbol, "status": "unavailable", "posts_analyzed": 0,
+                "feature_ready": False,
+                "notice": f"X recent search was rejected (HTTP {exc.code}). Check the bearer token and X API access tier.",
+            }
+        except (URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+            return {
+                "provider": "x", "symbol": symbol, "status": "unavailable", "posts_analyzed": 0,
+                "feature_ready": False,
+                "notice": "X recent search could not be reached. The technical forecast remains available.",
+            }
+
+        posts = payload.get("data") or []
+        scores: list[float] = []
+        weighted_total = 0.0
+        total_weight = 0.0
+        positive = negative = neutral = 0
+        latest_post: str | None = None
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            score = _sentiment_score(str(post.get("text") or ""))
+            metrics = post.get("public_metrics") if isinstance(post.get("public_metrics"), dict) else {}
+            engagement = sum(max(0, int(metrics.get(key) or 0)) for key in (
+                "like_count", "reply_count", "repost_count", "quote_count",
+            ))
+            # Engagement matters but cannot let one viral post dominate every
+            # other observation. log1p keeps the weight bounded and stable.
+            weight = 1.0 + min(2.0, math.log1p(engagement) / 4.0)
+            scores.append(score)
+            weighted_total += score * weight
+            total_weight += weight
+            latest_post = max(latest_post or "", str(post.get("created_at") or ""))
+            if score > 0:
+                positive += 1
+            elif score < 0:
+                negative += 1
+            else:
+                neutral += 1
+
+        if not scores:
+            return {
+                "provider": "x", "symbol": symbol, "status": "ok", "posts_analyzed": 0,
+                "feature_ready": False, "sentiment": "neutral", "sentiment_score": 0.0,
+                "notice": "X recent search returned no matching public English posts for this instrument.",
+            }
+
+        weighted_score = weighted_total / total_weight if total_weight else 0.0
+        sentiment = "bullish" if weighted_score > 0.08 else "bearish" if weighted_score < -0.08 else "neutral"
+        return {
+            "provider": "x", "symbol": symbol, "status": "ok", "feature_ready": len(scores) >= 3,
+            "posts_analyzed": len(scores), "positive_posts": positive, "negative_posts": negative,
+            "neutral_posts": neutral, "sentiment": sentiment,
+            "sentiment_score": round(float(weighted_score), 4),
+            "mean_post_sentiment": round(float(sum(scores) / len(scores)), 4),
+            "latest_post_at": latest_post,
+            "window": "X recent search (provider retention and access tier apply)",
+            "notice": None if len(scores) >= 3 else "Too few matching posts for a forecast adjustment.",
+        }
+
+    return _cached(f"x-social:{symbol}", X_SOCIAL_CACHE_SECONDS, fetch)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -399,6 +529,11 @@ def _research_forecast(symbol: str, period: str) -> dict:
                    lambda: forecast_report(candles, symbol, RESEARCH_INTERVAL))
 
 
+def _research_forecast_with_social(symbol: str, period: str) -> dict:
+    """Technical forecast plus a separately labelled, current X context signal."""
+    return apply_live_social_overlay(_research_forecast(symbol, period), _social_sentiment(symbol))
+
+
 @app.get("/api/dashboard")
 def dashboard():
     status = _live_status()
@@ -450,6 +585,15 @@ def scorecard_actual(symbol: str, after: int = Query(ge=0)):
     }
 
 
+@app.get("/api/social/sentiment")
+def social_sentiment(symbol: str = "RELIANCE"):
+    """Current aggregate X sentiment for one known MarketMind instrument."""
+    resolved = resolve_symbol(symbol)
+    if resolved is None:
+        return _unknown_symbol(symbol)
+    return _social_sentiment(resolved)
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # Research workspace
 # ──────────────────────────────────────────────────────────────────────────
@@ -472,9 +616,10 @@ def research(symbol: str = "NIFTY 50", period: str = "Last 1 year"):
     live = _live_quote(resolved, "1D", spark=True)
 
     def build() -> dict:
+        forecast_period = period if period in ("Last 1 year", "Last 2 years", "Last 5 years") else "Last 2 years"
         return {
             "explanation": explain_prediction(resolved, period if period in ("Last 1 year", "Last 2 years", "Last 5 years") else "Last 2 years"),
-            "forecast": _research_forecast(resolved, period if period in ("Last 1 year", "Last 2 years", "Last 5 years") else "Last 2 years"),
+            "forecast": _research_forecast_with_social(resolved, forecast_period),
         }
 
     model = _cached(f"research:{resolved}:{period}", 600.0, build)
@@ -491,6 +636,7 @@ def research(symbol: str = "NIFTY 50", period: str = "Last 1 year"):
         "indicator_readings": readings,
         "explanation": model.get("explanation", {}),
         "forecast": model.get("forecast", {}),
+        "social_sentiment": model.get("forecast", {}).get("social_sentiment", {}),
         "strategy": strategy_catalog(["RSI", "MACD", "EMA"]),
         "disclaimer": "Model-generated research signals only. Not financial advice.",
     }

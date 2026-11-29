@@ -211,3 +211,55 @@ def _fit_predict_full(X, y, task: str) -> tuple:
     test_idx = np.array([len(X) - 1])
     p, _ = _fit_predict(X, y, train_idx, test_idx, task)
     return p
+
+
+def apply_live_social_overlay(report: dict[str, Any], social: dict[str, Any]) -> dict[str, Any]:
+    """Attach current X sentiment to a forecast without falsifying its accuracy.
+
+    X's recent-search API does not provide the years of timestamped social
+    history needed to train and validate a new XGBoost feature.  Until a
+    historical social-data store is available, the walk-forward metrics remain
+    technical-model metrics and a bounded, explicitly labelled *live overlay*
+    adjusts only the newest forward-looking call.  This keeps the result useful
+    while making sure a social input is never presented as a backtested model
+    feature that it is not.
+    """
+    result = dict(report)
+    latest = report.get("latest_forecast")
+    if not isinstance(latest, dict):
+        result["social_sentiment"] = social
+        return result
+
+    social_score = social.get("sentiment_score")
+    posts = social.get("posts_analyzed", 0)
+    usable = bool(social.get("feature_ready"))
+    if not usable or not isinstance(social_score, (int, float)) or posts < 3:
+        result["social_sentiment"] = social
+        return result
+
+    # The response probability expresses confidence in the selected direction,
+    # not necessarily the probability of UP. Convert it before applying the
+    # signed social adjustment, then convert it back for the public contract.
+    technical_confidence = float(latest.get("probability", 50.0)) / 100.0
+    technical_up = technical_confidence if latest.get("direction") == "UP" else 1.0 - technical_confidence
+    sample_strength = min(1.0, float(posts) / 30.0)
+    adjustment = max(-0.08, min(0.08, float(social_score) * 0.08 * sample_strength))
+    adjusted_up = max(0.07, min(0.93, technical_up + adjustment))
+    direction = "UP" if adjusted_up >= 0.5 else "DOWN"
+    displayed_confidence = adjusted_up if direction == "UP" else 1.0 - adjusted_up
+
+    result["latest_forecast"] = {
+        **latest,
+        "direction": direction,
+        "probability": round(displayed_confidence * 100.0, 1),
+        "technical_probability_up": round(technical_up * 100.0, 1),
+        "social_adjustment_pp": round(adjustment * 100.0, 2),
+        "horizon": "next candle (live social overlay)",
+    }
+    result["model"] = f"{report.get('model', 'technical model')} + live X sentiment overlay"
+    result["social_sentiment"] = social
+    result["forecast_note"] = (
+        "Accuracy, MAE, RMSE and Brier score measure the technical walk-forward model only. "
+        "The current X sentiment adjustment is a bounded live overlay, not a historically validated XGBoost feature."
+    )
+    return result
