@@ -373,8 +373,32 @@ export interface MarketCondition {
   monitor: string[];
   historical_context: string;
   sector_leaders: { sector: string; change_pct: number }[];
+  health_history: HealthPoint[];
+  backtest: HealthBacktest;
   disclaimer: string;
   error?: string;
+}
+
+export interface HealthPoint {
+  time: number;
+  health: number;
+  close: number;
+}
+
+export interface HealthBacktestRow {
+  bucket: string;
+  days: number;
+  avg_return_pct: number | null;
+  hit_rate_pct: number | null;
+}
+
+export interface HealthBacktest {
+  from_time: number | null;
+  to_time: number | null;
+  tested_days: number;
+  horizons: { horizon_days: number; rows: HealthBacktestRow[] }[];
+  summary: string;
+  note: string;
 }
 
 export interface CorrelationPair {

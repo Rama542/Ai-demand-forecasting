@@ -12,7 +12,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from app.services.history import daily_history
+from app.services.history import bars_for_period, daily_history
 from app.services.indicators import compute_features, sma
 from app.services.universe import INSTRUMENTS, lookup, normalize_symbol
 
@@ -243,73 +243,251 @@ def _band(score: int, labels: tuple[str, ...], reverse: bool = False) -> str:
 # ──────────────────────────────────────────────────────────────────────────
 # Market regime (Market Doctor)
 # ──────────────────────────────────────────────────────────────────────────
-REGIME_PILLARS = ("Trend", "Momentum", "Volatility", "Liquidity", "Breadth", "Sector strength")
+REGIME_PILLARS = ("Trend", "Momentum", "Volatility", "Liquidity", "Breadth", "Sector strength", "Fear (VIX)")
+
+# Bars needed before every pillar has a real reading: EMA50 / ADX settle and the
+# 60-day realised-volatility window fills.
+_HEALTH_WARMUP = 60
+# Trailing window for ranking today's INDIA VIX against its own recent past.
+_VIX_LOOKBACK = 252
+_VIX_MIN_HISTORY = 60
+_BACKTEST_HORIZONS = (5, 20)
+_STRONG, _WEAK = 55, 35
+
+
+def _band_arr(values: np.ndarray, low: float, high: float) -> np.ndarray:
+    """Vectorised :func:`_band_score` — same 2..98 clamp, same rounding."""
+    ratio = (np.asarray(values, dtype=float) - low) / (high - low)
+    return np.clip(np.round(ratio * 100.0), 2, 98).astype(int)
+
+
+def _fill(values: np.ndarray, fallback: np.ndarray | float) -> np.ndarray:
+    arr = np.asarray(values, dtype=float)
+    return np.where(np.isfinite(arr), arr, fallback)
+
+
+def _daily_constituent_moves(times: np.ndarray, index: str) -> tuple[np.ndarray, np.ndarray, list[dict[str, np.ndarray]]]:
+    """Per-day advances, declines and sector % moves of tracked Nifty 50 members.
+
+    Each member's daily change is aligned to the index's own dates, so day ``t``
+    only ever uses closes from day ``t`` and the member's previous session.
+    """
+    n = len(times)
+    position = {int(t): i for i, t in enumerate(times)}
+    advances = np.zeros(n, dtype=int)
+    declines = np.zeros(n, dtype=int)
+    sector_sum: dict[str, np.ndarray] = {}
+    sector_cnt: dict[str, np.ndarray] = {}
+    members = [s for s, m in INSTRUMENTS.items() if "Nifty 50" in m["universes"] and s != index][:25]
+    for member in members:
+        member_candles = daily_history(member, bars=1500)
+        if len(member_candles) < 30:
+            continue
+        sector = lookup(member)["sector"]
+        sums = sector_sum.setdefault(sector, np.zeros(n))
+        counts = sector_cnt.setdefault(sector, np.zeros(n, dtype=int))
+        for prev, cur in zip(member_candles, member_candles[1:]):
+            i = position.get(int(cur["time"]))
+            if i is None or not prev["close"]:
+                continue
+            change = (cur["close"] / prev["close"] - 1.0) * 100.0
+            if change > 0:
+                advances[i] += 1
+            else:
+                declines[i] += 1
+            sums[i] += change
+            counts[i] += 1
+    sector_daily = []
+    for i in range(n):
+        sector_daily.append({k: sector_sum[k][i] / sector_cnt[k][i] for k in sector_sum if sector_cnt[k][i]})
+    return advances, declines, sector_daily
+
+
+def _vix_percentile(times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """INDIA VIX close on each index date and its percentile rank (0–100) over
+    the trailing year. NaN where VIX has no bar or too little history."""
+    n = len(times)
+    level = np.full(n, np.nan)
+    rank = np.full(n, np.nan)
+    vix = daily_history("INDIA VIX", bars=1500)
+    if len(vix) < _VIX_MIN_HISTORY:
+        return level, rank
+    vix_times = [int(c["time"]) for c in vix]
+    vix_close = np.asarray([float(c["close"]) for c in vix], dtype=float)
+    where = {t: i for i, t in enumerate(vix_times)}
+    for i, t in enumerate(times):
+        j = where.get(int(t))
+        if j is None or j + 1 < _VIX_MIN_HISTORY or vix_close[j] <= 0:
+            continue
+        window = vix_close[max(0, j + 1 - _VIX_LOOKBACK): j + 1]
+        window = window[window > 0]
+        level[i] = vix_close[j]
+        rank[i] = float(np.mean(window <= vix_close[j]) * 100.0)
+    return level, rank
+
+
+def _health_series(index: str, candles: list[dict]) -> dict[str, Any]:
+    """Score every pillar on every trading day, using only data up to that day."""
+    feat = compute_features(candles)
+    close = np.asarray(feat["close"], dtype=float)
+    times = np.asarray([int(c["time"]) for c in candles], dtype=np.int64)
+    n = close.size
+
+    ema20 = _fill(feat["ema20"], close)
+    ema50 = _fill(feat["ema50"], close)
+    rsi = _fill(feat["rsi"], 50.0)
+    adx = _fill(feat["adx"], 20.0)
+    macd_hist = _fill(feat["macd_hist"], 0.0)
+    hi20, lo20 = _fill(feat["high20"], close), _fill(feat["low20"], close)
+    span = hi20 - lo20
+    channel = np.where(span > 0, (close - lo20) / np.where(span > 0, span, 1.0) * 100.0, 50.0)
+
+    # 60-day annualised realised volatility ending at each day (returns up to t).
+    rets = _log_returns(candles)
+    realised = np.zeros(n)
+    for t in range(_HEALTH_WARMUP, n):
+        realised[t] = float(np.std(rets[t - _HEALTH_WARMUP:t], ddof=1) * math.sqrt(252) * 100.0)
+
+    volume = np.asarray(feat["volume"], dtype=float)
+    csum = np.concatenate(([0.0], np.cumsum(volume)))
+    volume_ma = np.array([(csum[t + 1] - csum[max(0, t - 19)]) / (t + 1 - max(0, t - 19)) for t in range(n)])
+
+    advances, declines, sector_daily = _daily_constituent_moves(times, index)
+    tracked = advances + declines
+    breadth_ratio = np.where(tracked > 0, advances / np.maximum(tracked, 1) * 100.0, 50.0)
+    dispersion = np.array([(max(d.values()) - min(d.values())) if d else 0.0 for d in sector_daily])
+
+    vix_level, vix_rank = _vix_percentile(times)
+
+    # Ranges are set so a genuinely healthy market lands near 70–85 rather than
+    # pegging at 98, which keeps the pillars distinguishable.
+    scores = {
+        "Trend": _band_arr((close > ema20) * 24 + (close > ema50) * 24 + (rsi - 50) * 0.7 + (adx - 20) * 0.5, 8, 82),
+        "Momentum": _band_arr((rsi - 50) * 1.2 + np.where(close > 0, macd_hist / close * 100.0, 0.0) * 7.0 + (channel - 50) * 0.45, -18, 52),
+        "Volatility": _band_arr(36.0 - realised * 1.15, -14, 40),
+        "Liquidity": _band_arr(volume_ma / 1e6 * 9.0, 4, 86),
+        "Breadth": _band_arr(breadth_ratio - 50.0, -32, 32),
+        # A wide dispersion means leadership is rotating hard — informative but
+        # not automatically healthy, so it is scored in the middle of the range.
+        "Sector strength": _band_arr(72.0 - dispersion * 9.0, 20, 80),
+        # Low VIX relative to its own past year = calm = healthy. With no VIX
+        # reading the pillar is neutral (50) rather than invented.
+        "Fear (VIX)": np.where(np.isfinite(vix_rank), _band_arr(100.0 - _fill(vix_rank, 50.0), 0, 100), 50),
+    }
+    health = np.rint(np.mean(np.vstack(list(scores.values())), axis=0)).astype(int)
+    valid = np.arange(n) >= _HEALTH_WARMUP
+    return {
+        "times": times, "close": close, "health": health, "valid": valid, "scores": scores,
+        "ema20": ema20, "ema50": ema50, "rsi": rsi, "adx": adx, "macd_hist": macd_hist,
+        "channel": channel, "realised": realised, "volume_ma": volume_ma,
+        "advances": advances, "declines": declines, "breadth_ratio": breadth_ratio,
+        "dispersion": dispersion, "sector_daily": sector_daily,
+        "vix_level": vix_level, "vix_rank": vix_rank,
+    }
+
+
+def _health_backtest(series: dict[str, Any], name: str) -> dict[str, Any]:
+    """Average forward index return after strong / neutral / weak health days."""
+    close, health, valid = series["close"], series["health"], series["valid"]
+    n = close.size
+    buckets = (
+        ("Strong (55+)", lambda h: h >= _STRONG),
+        ("Neutral (35–54)", lambda h: (h >= _WEAK) & (h < _STRONG)),
+        ("Weak (<35)", lambda h: h < _WEAK),
+        ("All days (baseline)", lambda h: np.ones_like(h, dtype=bool)),
+    )
+    horizons = []
+    for h in _BACKTEST_HORIZONS:
+        usable = valid.copy()
+        usable[max(0, n - h):] = False
+        idx = np.flatnonzero(usable)
+        if idx.size == 0:
+            continue
+        fwd = (close[idx + h] / close[idx] - 1.0) * 100.0
+        rows = []
+        for label, rule in buckets:
+            mask = rule(health[idx])
+            count = int(mask.sum())
+            rows.append({
+                "bucket": label,
+                "days": count,
+                "avg_return_pct": round(float(np.mean(fwd[mask])), 2) if count else None,
+                "hit_rate_pct": round(float(np.mean(fwd[mask] > 0) * 100.0), 1) if count else None,
+            })
+        horizons.append({"horizon_days": h, "rows": rows})
+
+    first = int(np.argmax(valid)) if valid.any() else 0
+    summary = "Not enough history to test the score."
+    if horizons:
+        rows = {r["bucket"]: r for r in horizons[-1]["rows"]}
+        strong, weak, base = rows["Strong (55+)"], rows["Weak (<35)"], rows["All days (baseline)"]
+        h = horizons[-1]["horizon_days"]
+        if strong["days"] and weak["days"]:
+            edge = strong["avg_return_pct"] - weak["avg_return_pct"]
+            summary = (
+                f"Over the next {h} days, {name} returned {strong['avg_return_pct']:+.2f}% on average after strong-health days "
+                f"versus {weak['avg_return_pct']:+.2f}% after weak-health days (baseline {base['avg_return_pct']:+.2f}%). "
+                + ("In this history a high score lined up with better forward returns." if edge > 0
+                   else "In this history weak-health days were followed by stronger rebounds (mean reversion), "
+                        "so a low score marked dips that recovered rather than the start of deeper falls.")
+            )
+        elif base["days"]:
+            summary = f"Health never reached both the strong and weak bands in this history, so the score cannot be compared yet (baseline {base['avg_return_pct']:+.2f}% over {h} days)."
+    return {
+        "from_time": int(series["times"][first]) if n else None,
+        "to_time": int(series["times"][-1]) if n else None,
+        "tested_days": int(valid.sum()),
+        "horizons": horizons,
+        "summary": summary,
+        "note": "Each day's score uses only data up to that day. Forward windows overlap, so day counts overstate independent samples. Past behaviour does not guarantee future results.",
+    }
 
 
 def market_condition(symbol: str = "NIFTY 50", period: str = "Last 1 year") -> dict[str, Any]:
-    """Score six pillars of market health from real index and constituent history."""
+    """Score seven pillars of market health from real index, constituent and VIX history."""
     index = normalize_symbol(symbol)
     meta = lookup(index)
-    candles = daily_history(index, period=period)
-    if len(candles) < 90:
+    window = bars_for_period(period)
+    full = daily_history(index, bars=1500)
+    if len(full) < _HEALTH_WARMUP + 30:
         return {"error": "Not enough index history to score market conditions."}
 
-    feat = compute_features(candles)
-    close = np.asarray(feat["close"], dtype=float)
-    rets = _log_returns(candles)
-    last = float(close[-1])
+    series = _health_series(index, full)
+    last = float(series["close"][-1])
+    ema20, ema50 = float(series["ema20"][-1]), float(series["ema50"][-1])
+    rsi, adx = float(series["rsi"][-1]), float(series["adx"][-1])
+    macd_hist = float(series["macd_hist"][-1])
+    channel_position = float(series["channel"][-1])
+    realised = float(series["realised"][-1])
+    advances, declines = int(series["advances"][-1]), int(series["declines"][-1])
+    breadth_ratio = float(series["breadth_ratio"][-1])
+    sector_dispersion = float(series["dispersion"][-1])
+    sector_avg = series["sector_daily"][-1]
+    vix_level, vix_rank = float(series["vix_level"][-1]), float(series["vix_rank"][-1])
+    score_now = {k: int(v[-1]) for k, v in series["scores"].items()}
+    breadth_score = score_now["Breadth"]
 
-    ema20, ema50 = float(feat["ema20"][-1]), float(feat["ema50"][-1])
-    rsi = float(feat["rsi"][-1]) if not np.isnan(feat["rsi"][-1]) else 50.0
-    adx = float(feat["adx"][-1]) if not np.isnan(feat["adx"][-1]) else 20.0
-    macd_hist = float(feat["macd_hist"][-1])
-    realised = float(np.std(rets[-60:], ddof=1) * math.sqrt(252) * 100.0) if rets.size > 60 else 0.0
-    hi20, lo20 = float(feat["high20"][-1]), float(feat["low20"][-1])
-    channel_position = ((last - lo20) / (hi20 - lo20) * 100.0) if hi20 > lo20 else 50.0
-    above_ema20 = (close > ema20).astype(float)[-60:]
-    # Ranges are set so a genuinely healthy market lands near 70–85 rather than
-    # pegging at 98, which keeps the six pillars distinguishable.
-    trend_score = _band_score(
-        (last > ema20) * 24 + (last > ema50) * 24 + (rsi - 50) * 0.7 + (adx - 20) * 0.5,
-        low=8, high=82,
+    vix_detail = (
+        f"INDIA VIX {vix_level:.2f}, higher than {vix_rank:.0f}% of the last year's readings."
+        if math.isfinite(vix_rank) else "No INDIA VIX reading for this date, so the pillar is held neutral at 50."
     )
-    momentum_score = _band_score(
-        (rsi - 50) * 1.2 + (macd_hist / last * 100.0 if last else 0) * 7.0 + (channel_position - 50) * 0.45,
-        low=-18, high=52,
-    )
-    volatility_score = _band_score(36.0 - realised * 1.15, low=-14, high=40)
-    volume_ma = float(np.mean(feat["volume"][-20:]))
-    liquidity_score = _band_score(volume_ma / 1e6 * 9.0, low=4, high=86)
-
-    members = [s for s, m in INSTRUMENTS.items() if "Nifty 50" in m["universes"] and s != index][:25]
-    advances, declines, sector_moves = 0, 0, {}
-    for member in members:
-        member_candles = daily_history(member, period="Last 3 months")
-        if len(member_candles) < 30:
-            continue
-        change = (member_candles[-1]["close"] / member_candles[-2]["close"] - 1.0) * 100.0
-        advances += 1 if change > 0 else 0
-        declines += 1 if change <= 0 else 0
-        sector = lookup(member)["sector"]
-        sector_moves.setdefault(sector, []).append(change)
-    breadth_ratio = (advances / (advances + declines) * 100.0) if (advances + declines) else 50.0
-    breadth_score = _band_score(breadth_ratio - 50.0, low=-32, high=32)
-
-    sector_avg = {k: float(np.mean(v)) for k, v in sector_moves.items() if v}
-    sector_dispersion = (max(sector_avg.values()) - min(sector_avg.values())) if sector_avg else 0.0
-    # A wide dispersion means leadership is rotating hard — informative but not
-    # automatically healthy, so it is scored in the middle of the range.
-    sector_score = _band_score(72.0 - sector_dispersion * 9.0, low=20, high=80)
-
     pillars = [
-        {"pillar": "Trend", "score": trend_score, "detail": f"Close {last:,.0f} vs EMA20 {ema20:,.0f} / EMA50 {ema50:,.0f}, ADX {adx:.0f}."},
-        {"pillar": "Momentum", "score": momentum_score, "detail": f"RSI {rsi:.0f}, MACD histogram {'positive' if macd_hist >= 0 else 'negative'}, {channel_position:.0f}% of the 20-bar channel."},
-        {"pillar": "Volatility", "score": volatility_score, "detail": f"60-day realised volatility {realised:.1f}% annualised."},
-        {"pillar": "Liquidity", "score": liquidity_score, "detail": f"Average traded volume {np.mean(feat['volume'][-20:]):,.0f} over the last 20 sessions."},
+        {"pillar": "Trend", "score": score_now["Trend"], "detail": f"Close {last:,.0f} vs EMA20 {ema20:,.0f} / EMA50 {ema50:,.0f}, ADX {adx:.0f}."},
+        {"pillar": "Momentum", "score": score_now["Momentum"], "detail": f"RSI {rsi:.0f}, MACD histogram {'positive' if macd_hist >= 0 else 'negative'}, {channel_position:.0f}% of the 20-bar channel."},
+        {"pillar": "Volatility", "score": score_now["Volatility"], "detail": f"60-day realised volatility {realised:.1f}% annualised."},
+        {"pillar": "Liquidity", "score": score_now["Liquidity"], "detail": f"Average traded volume {series['volume_ma'][-1]:,.0f} over the last 20 sessions."},
         {"pillar": "Breadth", "score": breadth_score, "detail": f"{advances} of {advances + declines} tracked constituents advanced in the latest session."},
-        {"pillar": "Sector strength", "score": sector_score, "detail": f"Leadership spread of {sector_dispersion:.2f}% between the strongest and weakest tracked sector."},
+        {"pillar": "Sector strength", "score": score_now["Sector strength"], "detail": f"Leadership spread of {sector_dispersion:.2f}% between the strongest and weakest tracked sector."},
+        {"pillar": "Fear (VIX)", "score": score_now["Fear (VIX)"], "detail": vix_detail},
     ]
-    health = int(round(sum(p["score"] for p in pillars) / len(pillars)))
+    health = int(series["health"][-1])
+
+    start = max(int(np.argmax(series["valid"])), series["close"].size - window)
+    health_history = [
+        {"time": int(series["times"][i]), "health": int(series["health"][i]), "close": round(float(series["close"][i]), 2)}
+        for i in range(start, series["close"].size)
+    ]
+    candles = series["close"].size - start
 
     leaders = sorted(sector_avg.items(), key=lambda kv: kv[1], reverse=True)
     observations: list[str] = []
@@ -341,6 +519,8 @@ def market_condition(symbol: str = "NIFTY 50", period: str = "Last 1 year") -> d
         risks.append("Narrow breadth means the index can be carried by very few large constituents.")
     if adx < 18:
         risks.append(f"ADX at {adx:.0f} points to a range-bound tape where trend-following rules repeatedly get whipsawed.")
+    if math.isfinite(vix_rank) and vix_rank >= 80:
+        risks.append(f"INDIA VIX at {vix_level:.2f} is in the top {100 - vix_rank:.0f}% of its past year, so option markets are pricing elevated fear.")
     if not risks:
         risks.append("No volatility, breadth or positioning threshold is currently flashing a risk flag.")
 
@@ -348,7 +528,7 @@ def market_condition(symbol: str = "NIFTY 50", period: str = "Last 1 year") -> d
         "symbol": index,
         "name": meta["name"],
         "period": period,
-        "candles": len(candles),
+        "candles": candles,
         "health_score": health,
         "verdict": _band(health, ("Risk-off", "Cautious", "Balanced", "Constructive")),
         "pillars": pillars,
@@ -360,10 +540,12 @@ def market_condition(symbol: str = "NIFTY 50", period: str = "Last 1 year") -> d
             "Re-check breadth after the next index rebalance or a large F&O expiry.",
         ],
         "historical_context": (
-            f"Scored on {len(candles)} daily candles over {period} ({meta['name']}). "
-            "The health score blends six equally weighted pillars, so a single strong pillar cannot dominate the verdict."
+            f"Scored on {candles} daily candles over {period} ({meta['name']}). "
+            "The health score blends seven equally weighted pillars, so a single strong pillar cannot dominate the verdict."
         ),
-        "sector_leaders": [{"sector": k, "change_pct": round(v, 2)} for k, v in leaders[:6]],
+        "sector_leaders": [{"sector": k, "change_pct": round(float(v), 2)} for k, v in leaders[:6]],
+        "health_history": health_history,
+        "backtest": _health_backtest(series, meta["name"]),
         "disclaimer": "Research diagnostics only. Not investment advice.",
     }
 
