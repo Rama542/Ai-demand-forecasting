@@ -10,6 +10,7 @@ import { api, type Interval, type Quote } from "@/lib/api";
 import { compact, num, pct, pctPlain, scoreLabel, scoreTone, tone, INTERVALS } from "@/lib/format";
 import { PageHeader } from "@/components/shell/UserMenu";
 import { SymbolInput } from "@/components/SymbolInput";
+import { RecentCalls } from "@/components/forecast/RecentCalls";
 
 /** SLATE's hero block: one headline figure, then a horizontal rail of cards. */
 function HeroQuote({ quote, isLoading }: { quote: Quote | null | undefined; isLoading: boolean }) {
@@ -243,12 +244,14 @@ export default function DashboardPage() {
                 </>
               )}
             </Card>
+
+            <RecentCalls symbol="NIFTY 50" />
           </div>
 
           <div className="stack">
             <Card
               title="Market Doctor"
-              subtitle="Six-pillar regime score for NIFTY 50"
+              subtitle="Seven-pillar regime score for NIFTY 50"
               actions={
                 <Link className="btn btn-ghost btn-sm" href="/market-doctor">
                   Full report

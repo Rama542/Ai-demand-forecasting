@@ -9,6 +9,12 @@ services:
     dockerfilePath: ./Dockerfile
     plan: free
     healthCheckPath: /api/health
+    autoDeploy: true
+    # Redeploy on backend changes, including the daily NSE data commit from
+    # .github/workflows/nse-daily-update.yml, so new closes reach the site.
+    buildFilter:
+      paths:
+        - backend/**
     envVars:
       - key: MARKET_DATA_MODE
         value: live
@@ -30,6 +36,10 @@ services:
     buildCommand: npm ci && npm run build && cp -r .next/static .next/standalone/.next/static
     startCommand: HOSTNAME=0.0.0.0 node .next/standalone/server.js
     healthCheckPath: /
+    # The daily data commit only touches backend/, so it must not rebuild the site.
+    buildFilter:
+      ignoredPaths:
+        - backend/**
     envVars:
       - key: NODE_VERSION
         value: "20"

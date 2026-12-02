@@ -213,6 +213,77 @@ def _fit_predict_full(X, y, task: str) -> tuple:
     return p
 
 
+RECENT_WINDOW = 504  # same two-year training window as the research forecast
+
+
+def recent_track_record(candles: list[dict], days: int = 10) -> dict[str, Any]:
+    """Replay the model's next-day call for each of the last ``days`` sessions.
+
+    For every anchor day the model is refitted on bars up to and including that
+    day only, exactly as it would have been run that evening, so no later price
+    leaks into the call. Each call is then compared with the real next close.
+    The newest anchor has no next close yet and is returned as pending.
+
+    The expected close turns the call into a price: base x (1 + (2p - 1) x m),
+    where p is the probability of UP and m the average absolute daily move over
+    the 20 sessions before the anchor. It always agrees with the called direction
+    and shrinks towards the base close when the model is unsure.
+    """
+    days = max(1, min(30, int(days)))
+    if len(candles) < MIN_SAMPLES + days:
+        return {"error": f"Need at least {MIN_SAMPLES + days} daily bars for a track record", "calls": []}
+
+    calls = []
+    n = len(candles)
+    for k in range(n - days, n):
+        window = candles[max(0, k + 1 - RECENT_WINDOW):k + 1]
+        X, y_dir, _, _ = _build_dataset(window)
+        prob_up = _fit_predict_full(X, y_dir, "class")
+        prob_up = float(prob_up[0]) if prob_up is not None and len(prob_up) else 0.5
+        prob_up = min(0.93, max(0.07, prob_up))
+        direction = "UP" if prob_up >= 0.5 else "DOWN"
+
+        closes = np.array([c["close"] for c in window[-21:]], dtype=float)
+        avg_move = float(np.mean(np.abs(np.diff(closes) / closes[:-1]))) if len(closes) > 1 else 0.0
+        base = float(candles[k]["close"])
+        expected = base * (1.0 + (2.0 * prob_up - 1.0) * avg_move)
+
+        call = {
+            "anchor_time": int(candles[k]["time"]),
+            "base_close": round(base, 2),
+            "direction": direction,
+            "probability": round((prob_up if direction == "UP" else 1.0 - prob_up) * 100.0, 1),
+            "expected_close": round(expected, 2),
+            "status": "pending",
+        }
+        if k + 1 < n:
+            actual = float(candles[k + 1]["close"])
+            went_up = actual > base
+            call.update({
+                "status": "resolved",
+                "target_time": int(candles[k + 1]["time"]),
+                "actual_close": round(actual, 2),
+                "actual_change_pct": round((actual / base - 1.0) * 100.0, 2),
+                "correct": (direction == "UP") == went_up,
+                "baseline_correct": went_up,
+                "close_error_pct": round(abs(expected - actual) / actual * 100.0, 2),
+            })
+        calls.append(call)
+
+    calls.reverse()  # newest first
+    done = [c for c in calls if c["status"] == "resolved"]
+    hits = sum(1 for c in done if c["correct"])
+    return {
+        "calls": calls,
+        "resolved": len(done),
+        "correct": hits,
+        "accuracy": round(hits / len(done) * 100.0, 1) if done else None,
+        "baseline_accuracy": round(sum(1 for c in done if c["baseline_correct"]) / len(done) * 100.0, 1) if done else None,
+        "avg_close_error_pct": round(float(np.mean([c["close_error_pct"] for c in done])), 2) if done else None,
+        "method": "Refitted each day on data up to that day only; compared with the real next daily close.",
+    }
+
+
 def apply_live_social_overlay(report: dict[str, Any], social: dict[str, Any]) -> dict[str, Any]:
     """Attach current X sentiment to a forecast without falsifying its accuracy.
 

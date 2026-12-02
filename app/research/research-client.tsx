@@ -12,6 +12,7 @@ import { PageHeader } from "@/components/shell/UserMenu";
 import { useRouter, useSearchParams } from "next/navigation";
 import { SymbolInput } from "@/components/SymbolInput";
 import { ForecastCapture } from "@/components/scorecard/ForecastCapture";
+import { RecentCalls } from "@/components/forecast/RecentCalls";
 
 type Tab = "price" | "forecast" | "technicals";
 
@@ -230,7 +231,7 @@ function ForecastTab({ bundle }: { bundle: ResearchBundle }) {
 
   if (!explanation || explanation.error || explanation.contributions.length === 0) {
     return (
-      <div className="stack"><ForecastCapture bundle={bundle} /><Card>
+      <div className="stack"><ForecastCapture bundle={bundle} /><RecentCalls symbol={bundle.symbol} /><Card>
         <EmptyState
           icon="info"
           title="No explanation for this window"
@@ -250,6 +251,7 @@ function ForecastTab({ bundle }: { bundle: ResearchBundle }) {
   return (
     <div className="stack">
       <ForecastCapture bundle={bundle} />
+      <RecentCalls symbol={bundle.symbol} />
       <Card
         title="What drives the next call"
         subtitle={`${explanation.model} · ${explanation.samples} samples · ${explanation.period}`}

@@ -1,0 +1,46 @@
+# Adds each new NSE trading day to backend/app/data and commits it.
+# Render redeploys the API on that commit, so the website gets the new
+# close even if the free instance was asleep when NSE published it.
+name: NSE daily data update
+
+on:
+  schedule:
+    # 20:00 and 23:00 IST (14:30 / 17:30 UTC), Monday to Friday.
+    - cron: "30 14 * * 1-5"
+    - cron: "30 17 * * 1-5"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nse-daily-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The updater uses only the standard library, so no pip install is needed.
+      - name: Download missing trading days
+        working-directory: backend
+        run: python scripts/update_nse_history.py
+
+      - name: Commit new data
+        run: |
+          if git diff --quiet -- backend/app/data; then
+            echo "No new trading days."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add backend/app/data
+          git commit -m "data: NSE daily closes through $(date -u +%Y-%m-%d)"
+          git push

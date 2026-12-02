@@ -361,13 +361,22 @@ def save() -> None:
         os.replace(tmp, DATA_FILE)
 
 
-def update_recent(stock_symbols: list[str], max_days: int = 60) -> dict[str, Any]:
-    """Fetch trading days published since the stored history ends."""
+def update_recent(stock_symbols: list[str], empty_store_days: int = 60,
+                  overlap_days: int = 7) -> dict[str, Any]:
+    """Fetch every trading day published since the stored history ends.
+
+    There is no cap on how far back this reaches: after a long break every
+    missing day is filled, so the series never gets a hole. The last
+    ``overlap_days`` are re-scanned too (already-stored rows are skipped), which
+    catches a day whose index file was published before its equity bhavcopy.
+    """
     _ensure_loaded()
     _status["last_update_attempt"] = datetime.now(timezone.utc).isoformat()
     last = status()["last_date"]
-    start = (datetime.strptime(last, "%Y-%m-%d").date() + timedelta(days=1)) if last else date.today() - timedelta(days=max_days)
-    start = max(start, date.today() - timedelta(days=max_days))
+    if last:
+        start = datetime.strptime(last, "%Y-%m-%d").date() - timedelta(days=overlap_days)
+    else:
+        start = date.today() - timedelta(days=empty_store_days)
     if start > date.today():
         return {"rows_added": 0}
     try:
@@ -389,8 +398,12 @@ def update_recent(stock_symbols: list[str], max_days: int = 60) -> dict[str, Any
         return {"rows_added": 0, "error": str(exc)}
 
 
-def start_background_updates(stock_symbols: list[str], every_hours: float = 6.0) -> None:
-    """Top up the history now and every few hours, without blocking startup."""
+def start_background_updates(stock_symbols: list[str], every_hours: float = 1.0) -> None:
+    """Top up the history now and every hour, without blocking startup.
+
+    NSE publishes a session's files in the evening (IST); hourly checks pick a
+    new close up within an hour of it appearing.
+    """
     if os.getenv("NSE_AUTO_UPDATE", "1") == "0":
         return
 

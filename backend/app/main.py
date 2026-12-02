@@ -10,9 +10,11 @@ the UI renders an error or empty state instead.
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import math
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -27,7 +29,7 @@ from app.services.market_data import (
     SYMBOLS, hub as market_hub, normalize_interval, normalize_symbol,
 )
 from app.services.backtester import run_backtest
-from app.services.forecast import apply_live_social_overlay, forecast_report
+from app.services.forecast import apply_live_social_overlay, forecast_report, recent_track_record
 from app.services.recommendation import generate_recommendation, indicator_readings
 from app.services.strategies import STRATEGIES, execution_notes, strategy_catalog
 from app.services.analytics import (
@@ -42,6 +44,21 @@ from app.services.universe import INSTRUMENTS, list_instruments, list_universes,
 RESEARCH_INTERVAL = "1D"
 
 
+def _warm_recent_calls() -> None:
+    """Keep the dashboard's NIFTY 50 track record computed as new closes land.
+
+    The replay refits the model once per day shown, which is slow on a small
+    host, so it runs here rather than on the first visitor's request. The cache
+    key includes the latest bar, so each new close is picked up on the next pass.
+    """
+    while True:
+        try:
+            forecast_recent("NIFTY 50", 10)
+        except Exception as exc:  # never let a warm-up failure kill the thread
+            logging.getLogger(__name__).info("Recent-calls warm-up failed: %s", exc)
+        time.sleep(15 * 60)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     market_hub.start()
@@ -49,6 +66,7 @@ async def lifespan(_: FastAPI):
         [s for s, meta in INSTRUMENTS.items() if meta["kind"] != "index"]
     )
     scanner.warm_up()
+    threading.Thread(target=_warm_recent_calls, name="recent-calls-warmup", daemon=True).start()
     try:
         yield
     finally:
@@ -583,6 +601,26 @@ def scorecard_actual(symbol: str, after: int = Query(ge=0)):
         "anchor_bar": anchor,
         "next_bar": next_bar,
     }
+
+
+@app.get("/api/forecast/recent")
+def forecast_recent(symbol: str = "NIFTY 50", days: int = Query(10, ge=1, le=30)):
+    """The model's call for each of the last few sessions next to the real close.
+
+    Uses completed real daily bars only, so a simulated or in-progress price can
+    never be counted as an outcome. Cached per latest bar: a new close published
+    by NSE produces a fresh track record on the next request.
+    """
+    resolved = resolve_symbol(symbol)
+    if resolved is None:
+        return _unknown_symbol(symbol)
+    if not nse_data.has(resolved):
+        return {"symbol": resolved, "error": "No real daily history is available for this instrument.", "calls": []}
+    bars = nse_data.candles(resolved)
+    key = f"recent:{resolved}:{days}:{bars[-1]['time']}"
+    record = _cached(key, 6 * 3600.0, lambda: recent_track_record(bars, days))
+    return {"symbol": resolved, "source": nse_data.source_for(resolved),
+            "latest_close_time": int(bars[-1]["time"]), **record}
 
 
 @app.get("/api/social/sentiment")

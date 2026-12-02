@@ -11,7 +11,7 @@ import { PERIODS } from "./format";
 const RAW_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ??
   process.env.NEXT_PUBLIC_API_URL ??
-  "http://localhost:8000";
+  "http://localhost:8001";
 
 /** Strip a trailing slash so path joins stay predictable. */
 export const API_BASE = RAW_BASE.replace(/\/+$/, "");
@@ -203,6 +203,35 @@ export interface ScorecardActual {
   latest_bar: Candle;
   anchor_bar: Candle | null;
   next_bar: Candle | null;
+}
+
+export interface RecentCall {
+  anchor_time: number;
+  base_close: number;
+  direction: "UP" | "DOWN";
+  probability: number;
+  expected_close: number;
+  status: "pending" | "resolved";
+  target_time?: number;
+  actual_close?: number;
+  actual_change_pct?: number;
+  correct?: boolean;
+  baseline_correct?: boolean;
+  close_error_pct?: number;
+}
+
+export interface RecentCallsResponse {
+  symbol: string;
+  source?: string;
+  latest_close_time?: number;
+  calls: RecentCall[];
+  resolved?: number;
+  correct?: number;
+  accuracy?: number | null;
+  baseline_accuracy?: number | null;
+  avg_close_error_pct?: number | null;
+  method?: string;
+  error?: string;
 }
 
 export interface AccuracyResponse extends ForecastSummary {
@@ -787,6 +816,9 @@ export const api = {
 
   accuracy: (signal?: AbortSignal) =>
     request<AccuracyResponse>("/api/forecast/accuracy", { signal, timeoutMs: 120_000 }),
+
+  recentCalls: (symbol: string, days = 10, signal?: AbortSignal) =>
+    request<RecentCallsResponse>(`/api/forecast/recent${qs({ symbol, days })}`, { signal, timeoutMs: 240_000 }),
 
   scorecardActual: (symbol: string, after: number, signal?: AbortSignal) =>
     request<ScorecardActual>(`/api/forecast/scorecard/actual${qs({ symbol, after })}`, { signal, timeoutMs: 20_000 }),
