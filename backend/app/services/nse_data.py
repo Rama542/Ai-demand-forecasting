@@ -255,12 +255,20 @@ def fetch_yahoo_daily(ticker: str, rng: str = "10y") -> list[dict]:
     except Exception as exc:  # network, schema or rate limit
         logger.warning("Yahoo history for %s unavailable: %s", ticker, exc)
         return []
+    # Yahoo's last daily bar is the session still in progress. Only completed
+    # sessions may enter the history, so today's bar is dropped until the
+    # market has closed and the closing price has settled (16:00 IST).
+    now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    today_ist = now_ist.date().isoformat()
+    session_closed = now_ist.hour >= 16
     rows = []
     for i, ts in enumerate(result.get("timestamp") or []):
         o, h, l, c = (quote[k][i] for k in ("open", "high", "low", "close"))
         if None in (o, h, l, c) or c <= 0:
             continue
         day = datetime.fromtimestamp(ts + 19800, timezone.utc).date().isoformat()  # IST date
+        if day > today_ist or (day == today_ist and not session_closed):
+            continue
         rows.append({"date": day, "open": round(o, 2), "high": round(h, 2), "low": round(l, 2),
                      "close": round(c, 2), "prev_close": 0.0, "volume": int(quote["volume"][i] or 0)})
     return rows

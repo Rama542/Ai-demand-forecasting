@@ -7,6 +7,7 @@ Provider adapters can be swapped via env config. Nothing in this module returns
 invented market data: when a data source is unavailable the endpoint says so and
 the UI renders an error or empty state instead.
 """
+import app.env  # noqa: F401  (must run first: loads .env before any module reads os.environ)
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -74,7 +75,10 @@ async def lifespan(_: FastAPI):
 
 
 def _cors_origins() -> list[str]:
-    raw = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+    raw = os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:3001,http://127.0.0.1:3001,http://localhost:3000,http://127.0.0.1:3000",
+    )
     origins = [origin.strip() for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
     return origins or ["http://localhost:3000"]
 
