@@ -83,10 +83,20 @@ def _cors_origins() -> list[str]:
     return origins or ["http://localhost:3000"]
 
 
+# The deployed frontends (Vercel production + this team's preview URLs, and the
+# Render web service) are always allowed, so a stale CORS_ORIGINS value on the
+# host cannot silently cut the published site off from the API.
+DEFAULT_CORS_ORIGIN_REGEX = (
+    r"https://(ai-demand-forecasting(-[a-z0-9]+-rama542s-projects)?\.vercel\.app"
+    r"|marketmind-web(-[a-z0-9]+)?\.onrender\.com)"
+)
+
+
 app = FastAPI(title="MarketMind AI", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins(),
+    allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX", DEFAULT_CORS_ORIGIN_REGEX),
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
